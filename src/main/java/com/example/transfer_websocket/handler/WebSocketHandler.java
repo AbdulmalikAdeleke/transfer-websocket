@@ -1,7 +1,9 @@
 package com.example.transfer_websocket.handler;
 
+import com.example.transfer_websocket.InstanceProvider;
 import com.example.transfer_websocket.cryptoUtils.Crypto;
 import org.jspecify.annotations.NonNull;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Component;
 import org.springframework.web.socket.CloseStatus;
 import org.springframework.web.socket.TextMessage;
@@ -20,8 +22,15 @@ public class WebSocketHandler extends TextWebSocketHandler {
 
     // deviceId -> session
     private final Map<String, WebSocketSession> deviceSessions = new ConcurrentHashMap<>();
+    private final StringRedisTemplate redisTemplate;
+    private final InstanceProvider instanceProvider;
 
     private final ObjectMapper mapper = new ObjectMapper();
+
+    public WebSocketHandler(StringRedisTemplate redisTemplate, InstanceProvider instanceProvider) {
+        this.redisTemplate = redisTemplate;
+        this.instanceProvider = instanceProvider;
+    }
 
     /**
      * === onOpen ===
@@ -52,16 +61,24 @@ public class WebSocketHandler extends TextWebSocketHandler {
 //        JsonNode decryptedJson = mapper.readTree(decryptedJsonString);
 
         // change json to decryptedJson here if encryption/decryption enabled
-       String intent = json.has("intent") ? json.get("intent").textValue() : "";
+      // String intent = json.has("intent") ? json.get("intent").textValue() : "";
+        // ✅ Modern: use path() instead of get() — never returns null
+        String intent = json.path("intent").asString(""); // returns "" if missing or null node
+        String deviceId = json.has("deviceId") ? json.get("deviceId").asString("") : null;
         // === REGISTER DEVICE ===
         if ("register".equalsIgnoreCase(intent)) {
 
-            String deviceId = json.has("deviceId") ? json.get("deviceId").textValue() : "";
             if (deviceId == null || deviceId.isEmpty()) // OR check-if deviceId NOT in list of registered terminals FROM DB
             {
                 session.close(CloseStatus.BAD_DATA);
                 return;
             }
+
+
+            // THIS IS WHERE I REGISTER instance -> device in Redis
+            // Save mapping: deviceId -> instanceId
+            redisTemplate.opsForValue().set(deviceId, instanceProvider.getInstanceId());
+            // redisTemplate.opsForValue().set(deviceId, instanceProvider.getInstanceId(), 5, TimeUnit.MINUTES);
 
             //Save deviceId to db - Schema like (deviceId, status, createdAt?, updatedAt?)
 
@@ -76,6 +93,30 @@ public class WebSocketHandler extends TextWebSocketHandler {
 
             System.out.println("REGISTERED: " + deviceId + " with " + session.getId());
         }
+        else if ("clean-up".equalsIgnoreCase(intent)) {
+            if (deviceId != null && !deviceId.isEmpty()) {
+                // Remove stale session and close it if still open
+                WebSocketSession stale = deviceSessions.remove(deviceId);
+                if (stale != null && stale.isOpen()) {
+                    try {
+                        stale.close(CloseStatus.NORMAL);
+                    } catch (Exception ignored) {
+
+                    }
+                }
+
+                // Remove from Redis
+                redisTemplate.delete(deviceId);
+
+                // Remove deviceId from session attributes
+                session.getAttributes().remove("deviceId");
+
+                System.out.println("CLEANED UP: " + deviceId + " | Session: " + session.getId());
+            } else {
+                System.err.println("CLEAN-UP failed: missing deviceId");
+                session.close(CloseStatus.BAD_DATA);
+            }
+        }
     }
 
     /**
@@ -87,6 +128,8 @@ public class WebSocketHandler extends TextWebSocketHandler {
         String deviceId = (String) session.getAttributes().get("deviceId");
         if (deviceId != null) {
             deviceSessions.remove(deviceId);
+            // remove from Redis
+            redisTemplate.delete(deviceId);
         }
     }
 
@@ -100,6 +143,8 @@ public class WebSocketHandler extends TextWebSocketHandler {
         // Clean up session map if session is still open or partially connected
         if (deviceId != null) {
             deviceSessions.remove(deviceId);
+            // remove from Redis
+            redisTemplate.delete(deviceId);
         }
 
         // Optionally close the session if still open
